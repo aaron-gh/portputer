@@ -18,6 +18,8 @@ mod speech;
 mod ui;
 #[cfg(windows)]
 mod updates;
+#[cfg(windows)]
+mod secure_input;
 
 #[cfg(not(windows))]
 fn main() {

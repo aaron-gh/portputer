@@ -16,17 +16,20 @@ pub struct WinInjector {
 }
 
 impl WinInjector {
+    /// Forget state after a desktop switch; never send releases to the new desktop.
+    pub fn discard_held(&mut self) { self.held.take(); }
+
     pub fn new(_session: SessionKind) -> WinInjector {
         WinInjector { held: Held::default() }
     }
 }
 
-fn send(inputs: &[KEYBDINPUT]) {
+fn send(inputs: &[KEYBDINPUT]) -> bool {
     let inputs: Vec<INPUT> = inputs
         .iter()
         .map(|ki| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: *ki } })
         .collect();
-    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
 }
 
 fn key_input(vk: u16, scan: u16, flags: u32) -> KEYBDINPUT {
@@ -43,13 +46,11 @@ fn post(def: &keys::KeyDef, down: bool) -> bool {
     match def.win {
         WinKey::Scan(scan) => {
             let extended = if scan & 0xFF00 == 0xE000 { KEYEVENTF_EXTENDEDKEY } else { 0 };
-            send(&[key_input(0, scan & 0xFF, KEYEVENTF_SCANCODE | extended | up)]);
-            true
+            send(&[key_input(0, scan & 0xFF, KEYEVENTF_SCANCODE | extended | up)])
         }
         WinKey::Vk(vk) => {
             let extended = if vk_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 };
-            send(&[key_input(vk, 0, extended | up)]);
-            true
+            send(&[key_input(vk, 0, extended | up)])
         }
         WinKey::None => false,
     }

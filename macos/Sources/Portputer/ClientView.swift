@@ -124,6 +124,10 @@ struct ClientView: View {
     private func controls(_ info: ServerInfo) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(info.sessionDescription)
+            if info.os == "windows" {
+                Button("Allow Secure Screens") { model.beginSecureEnrollment() }
+                Button("Use Normal Keyboard Only") { model.requestNormalKeyboard() }
+            }
             Toggle("Send Keyboard to Computer", isOn: Binding(get: { model.capturing }, set: { model.setCapturing($0) }))
             Text(model.capturing
                  ? "Every key goes to \(info.name). Control-Command-Escape returns the keyboard to this Mac."

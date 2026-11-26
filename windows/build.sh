@@ -38,7 +38,7 @@ fi
 
 export PORTPUTER_BUILD_NUMBER="${PORTPUTER_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 0)}"
 echo "Building the Windows app, build $PORTPUTER_BUILD_NUMBER."
-"$CARGO" build --release --target "$TARGET" -p portputer-windows -p portputer-agent
+"$CARGO" build --release --target "$TARGET" -p portputer-windows -p portputer-agent -p portputer-windows-input
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 NAME="Portputer-$VERSION-windows-x64"
