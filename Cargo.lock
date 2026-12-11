@@ -1401,6 +1401,7 @@ dependencies = [
  "embed-resource",
  "portputer-core",
  "tracing",
+ "tracing-subscriber",
  "windows",
 ]
 
