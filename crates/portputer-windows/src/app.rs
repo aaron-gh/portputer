@@ -196,6 +196,28 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|cell| cell.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
 }
 
+fn hook_handlers() -> hook::Handlers {
+    hook::Handlers {
+        key: |code, down, repeat| {
+            with_app(|a| {
+                if let Some(s) = &a.session {
+                    s.key(code, down, repeat);
+                }
+            });
+        },
+        shortcut: || {
+            with_app(|a| {
+                if a.capturing {
+                    a.set_capturing(false);
+                    a.say("Keyboard to Windows.");
+                } else if matches!(&a.conn, Conn::Connected(i) if i.trusted) {
+                    a.set_capturing(true);
+                }
+            });
+        },
+    }
+}
+
 fn data_dir() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join("Portputer")
@@ -300,7 +322,7 @@ impl App {
             pair_label: l("Pairing code from the computer"),
             pair_code: ui::edit(hwnd, id::PAIR_CODE, false),
             pair: ui::button(hwnd, "Pair", id::PAIR),
-            capture: ui::checkbox(hwnd, "Send keyboard to computer (Control-Windows-Escape returns it)", id::CAPTURE),
+            capture: ui::checkbox(hwnd, "Send keyboard to computer (Control-Windows-Escape)", id::CAPTURE),
             audio: ui::checkbox(hwnd, "Computer audio", id::AUDIO),
             mute_speakers: ui::checkbox(hwnd, "Mute computer speakers", id::MUTE_SPEAKERS),
             mic: ui::checkbox(hwnd, "Send microphone", id::MIC),
@@ -415,6 +437,13 @@ impl App {
         }
         ui::set_checked(c.capture, self.capturing);
         ui::set_checked(c.audio, self.audio_wanted);
+        if trusted {
+            if !hook::arm(hook_handlers()) {
+                tracing::warn!("Windows didn't allow the keyboard hook");
+            }
+        } else {
+            hook::disarm();
+        }
         ui::set_checked(c.mute_speakers, setting("mute_speakers").as_deref() == Some("1"));
         if idle {
             self.refresh_computers();
@@ -664,22 +693,7 @@ impl App {
             return;
         }
         if on {
-            let ok = hook::start(hook::Handlers {
-                key: |code, down, repeat| {
-                    with_app(|a| {
-                        if let Some(s) = &a.session {
-                            s.key(code, down, repeat);
-                        }
-                    });
-                },
-                escape: || {
-                    with_app(|a| {
-                        a.set_capturing(false);
-                        a.say("Keyboard to Windows.");
-                    });
-                },
-            });
-            if !ok {
+            if !hook::start(hook_handlers()) {
                 self.say("Windows didn't allow the keyboard hook.");
                 ui::set_checked(self.c.capture, false);
                 return;
@@ -689,7 +703,7 @@ impl App {
                 Conn::Connected(i) => i.name.clone(),
                 _ => String::new(),
             };
-            self.say(&format!("Keyboard to {name}. Control-Windows-Escape returns it."));
+            self.say(&format!("Keyboard to {name}. Control-Windows-Escape switches between {name} and Windows."));
         } else {
             self.capturing = false;
             hook::stop();
