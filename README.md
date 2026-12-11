@@ -48,7 +48,7 @@ Portputer is in the menu bar. The menu shows the version.
 
 - **Server:** paired devices connect to it. Connections are announced through VoiceOver.
 - **Pair New Device:** shows a pairing code, spelled out for VoiceOver.
-- **Connect to Computer:** controls another Mac or a Windows computer from this Mac. Send Keyboard to Computer takes every key, system shortcuts included, until Control-Command-Escape. Clipboards are kept in step; Send Files puts files in Downloads on the other computer.
+- **Connect to Computer:** controls another Mac or a Windows computer from this Mac. Send Keyboard to Computer takes every key, system shortcuts included; Control-Command-Escape switches it on and off while the Connect to Computer window is in front. Clipboards are kept in step; Send Files puts files in Downloads on the other computer.
 - **Settings:**
   - Paired Devices: the devices paired with this Mac, with Remove for each.
   - Internet Relay: reach this Mac from other networks (on by default).
