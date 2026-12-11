@@ -13,6 +13,8 @@ mod app;
 #[cfg(windows)]
 mod hook;
 #[cfg(windows)]
+mod logfile;
+#[cfg(windows)]
 mod speech;
 #[cfg(windows)]
 mod ui;

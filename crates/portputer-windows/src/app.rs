@@ -245,6 +245,7 @@ struct ServerEvents;
 
 impl ServerObserver for ServerEvents {
     fn event(&self, event: ServerEvent) {
+        tracing::info!("server: {event:?}");
         ui::run_on_ui(move || {
             with_app(|a| a.server_event(event));
         });
@@ -1105,6 +1106,7 @@ pub fn run() {
                 return;
             }
         }
+        crate::logfile::start();
         let _ = windows::Win32::UI::Controls::InitCommonControlsEx(&windows::Win32::UI::Controls::INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<windows::Win32::UI::Controls::INITCOMMONCONTROLSEX>() as u32,
             dwICC: windows::Win32::UI::Controls::ICC_STANDARD_CLASSES | windows::Win32::UI::Controls::ICC_BAR_CLASSES,

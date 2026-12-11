@@ -13,6 +13,7 @@ path = "src/main.rs"
 [target.'cfg(windows)'.dependencies]
 portputer-core = { path = "../portputer-core" }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
