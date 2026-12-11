@@ -63,7 +63,7 @@ Needs macOS 14.2 or later. Installing the microphone driver or login window supp
 One window, and an icon in the notification area. The window title shows the version.
 
 - The server for paired devices, Start at login, Pair New Device, and paired devices.
-- Computers on the network, Connect by Address, and the connected computer's controls: Send keyboard to computer (until Control-Windows-Escape), Computer audio, Send microphone, Use internet relay, Keys and Shortcuts, Power, Type, Send Files.
+- Computers on the network, Connect by Address, and the connected computer's controls: Send keyboard to computer (Control-Windows-Escape switches it on and off while Portputer's window is in front), Computer audio, Send microphone, Use internet relay, Keys and Shortcuts, Power, Type, Send Files.
 - With NVDA, status changes are spoken through NVDA.
 
 Not available on Windows: the Portputer Microphone input, typing before login, and Restart Without Disk Unlock (BitLocker).

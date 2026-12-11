@@ -12,6 +12,8 @@
 mod app;
 #[cfg(windows)]
 mod hook;
+#[cfg(any(windows, test))]
+mod keystate;
 #[cfg(windows)]
 mod logfile;
 #[cfg(windows)]
