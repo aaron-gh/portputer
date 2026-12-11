@@ -914,9 +914,16 @@ impl Drop for AudioSubscription {
         state.subscribers.retain(|s| s.id != self.subscriber.id);
         // Unmuted before the capture stops, so the speakers come back.
         let _ = apply_mute(&mut state);
-        if state.subscribers.is_empty() {
-            state.capture = None;
+        if !state.subscribers.is_empty() {
+            return;
         }
+        let Some(capture) = state.capture.take() else { return };
+        // Stopped without the lock held; a capture start waits for it.
+        state.stopping += 1;
+        drop(state);
+        drop(capture);
+        self.hub.state.lock().unwrap().stopping -= 1;
+        self.hub.stopped.notify_all();
     }
 }
 
@@ -945,12 +952,22 @@ struct HubState {
     format: (u32, u16, u32),
     next_id: u64,
     muted: bool,
+    /// Captures being stopped outside the lock.
+    stopping: usize,
 }
 
 #[derive(Default)]
 struct HubInner {
     state: Mutex<HubState>,
+    /// Signalled when a capture has stopped.
+    stopped: std::sync::Condvar,
+    /// Held while a capture starts, so one starts at a time. Not `state`:
+    /// a start can take seconds, and leaving clients and the send thread
+    /// don't wait for it.
+    starting: Mutex<()>,
 }
+
+type OnAudio = Box<dyn FnMut(&[f32], usize) + Send>;
 
 /// Shares one capture among every client listening.
 #[derive(Default)]
@@ -965,17 +982,39 @@ impl AudioHub {
         mute: bool,
         turn: Option<Arc<crate::turn::Allocation>>,
     ) -> Result<(AudioSubscription, ServerMessage, Result<(), String>), Error> {
+        self.subscribe_with(client_ip, client_id, mute, turn, &|on_audio| audio::start_capture(on_audio))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn subscribe_with(
+        &self,
+        client_ip: Option<std::net::IpAddr>,
+        client_id: String,
+        mute: bool,
+        turn: Option<Arc<crate::turn::Allocation>>,
+        start_capture: &dyn Fn(OnAudio) -> Result<Capture, Error>,
+    ) -> Result<(AudioSubscription, ServerMessage, Result<(), String>), Error> {
         let inner = self.0.clone();
+        let starting = inner.starting.lock().unwrap();
         let mut state = inner.state.lock().unwrap();
+        // A capture stops before another starts: at the login window,
+        // stopping puts back the outputs that starting changes.
+        while state.stopping > 0 {
+            state = inner.stopped.wait(state).unwrap();
+        }
         // A capture whose device went away delivers nothing; start a new one
         // on the current default device. The old send thread ends when the
         // old capture drops its sender.
         if state.capture.as_ref().is_some_and(|c| c.failed.load(Ordering::Relaxed)) {
-            state.capture = None;
+            let failed = state.capture.take();
+            drop(state);
+            drop(failed);
+            state = inner.state.lock().unwrap();
         }
         if state.capture.is_none() {
+            drop(state);
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(64);
-            let capture = audio::start_capture(move |samples, channels| {
+            let capture = start_capture(Box::new(move |samples: &[f32], channels: usize| {
                 // To stereo, 16-bit; the sending thread cuts it into packets.
                 let mut out = Vec::with_capacity(samples.len() / channels.max(1) * 2);
                 for frame in samples.chunks(channels.max(1)) {
@@ -985,17 +1024,28 @@ impl AudioHub {
                     out.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
                 }
                 let _ = tx.try_send(out);
-            });
-            let capture = capture?;
+            }));
+            let capture = match capture {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("audio capture not started: {e}");
+                    return Err(e);
+                }
+            };
+            tracing::info!("audio capture started: {} Hz, {} channels", capture.rate, capture.channels);
             // 5 ms packets.
             let frames_per_packet = (capture.rate / 200).max(1);
-            state.format = (capture.rate, 2, frames_per_packet);
-            state.capture = Some(capture);
             let hub = inner.clone();
             std::thread::Builder::new().name("portputer-audio-send".into()).spawn(move || {
                 send_thread(hub, rx, frames_per_packet as usize)
             })?;
+            // Only a subscriber holding `starting` installs a capture, so
+            // there's still none.
+            state = inner.state.lock().unwrap();
+            state.format = (capture.rate, 2, frames_per_packet);
+            state.capture = Some(capture);
         }
+        drop(starting);
         let socket = UdpSocket::bind(("0.0.0.0", 0))?;
         let port = socket.local_addr()?.port();
         let (key_bytes, key) = PacketKey::random();
@@ -1094,5 +1144,87 @@ fn send_thread(hub: Arc<HubInner>, rx: std::sync::mpsc::Receiver<Vec<i16>>, fram
                 let _ = sub.socket.send_to(&sub.key.seal(udp::KIND_AUDIO, seq, &payload), addr);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    fn subscribe(hub: &AudioHub, start: &dyn Fn(OnAudio) -> Result<Capture, Error>) -> AudioSubscription {
+        hub.subscribe_with(None, "client".into(), false, None, start).unwrap().0
+    }
+
+    fn tone(on_audio: OnAudio) -> Result<Capture, Error> {
+        Ok(audio::test_tone(on_audio))
+    }
+
+    #[test]
+    fn clients_subscribing_at_once_share_one_capture() {
+        let hub = Arc::new(AudioHub::default());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (hub, starts) = (hub.clone(), starts.clone());
+                std::thread::spawn(move || {
+                    subscribe(&hub, &|on_audio| {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        tone(on_audio)
+                    })
+                })
+            })
+            .collect();
+        let subs: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.0.state.lock().unwrap().subscribers.len(), 4);
+        drop(subs);
+        assert!(hub.0.state.lock().unwrap().capture.is_none());
+    }
+
+    #[test]
+    fn unsubscribing_does_not_wait_for_a_capture_start() {
+        let hub = Arc::new(AudioHub::default());
+        let first = subscribe(&hub, &tone);
+        // The first capture's device goes away: the next client starts another.
+        hub.0.state.lock().unwrap().capture.as_ref().unwrap().failed.store(true, Ordering::Relaxed);
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let second = {
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                subscribe(&hub, &|on_audio| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    tone(on_audio)
+                })
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (left_tx, left_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            drop(first);
+            left_tx.send(()).unwrap();
+        });
+        left_rx.recv_timeout(Duration::from_secs(5)).expect("unsubscribing waited for the capture start");
+        release_tx.send(()).unwrap();
+        let second = second.join().unwrap();
+        let state = hub.0.state.lock().unwrap();
+        assert!(state.capture.as_ref().is_some_and(|c| !c.failed.load(Ordering::Relaxed)));
+        assert_eq!(state.subscribers.len(), 1);
+        drop(state);
+        drop(second);
+    }
+
+    #[test]
+    fn capture_start_failure_is_returned_and_tried_again() {
+        let hub = AudioHub::default();
+        let result = hub.subscribe_with(None, "client".into(), false, None, &|_| Err(Error::Audio("no device".into())));
+        assert!(result.is_err());
+        assert!(hub.0.state.lock().unwrap().capture.is_none());
+        let _sub = subscribe(&hub, &tone);
+        assert!(hub.0.state.lock().unwrap().capture.is_some());
     }
 }

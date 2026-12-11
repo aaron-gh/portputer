@@ -32,6 +32,16 @@ pub struct Capture {
     _thread: StreamThread,
 }
 
+/// How long cpal waits for Windows to activate the device's audio client
+/// (`ActivateAudioInterfaceAsync`), per attempt.
+#[cfg(not(target_os = "android"))]
+const ACTIVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long `start_capture` waits for the stream: two activation attempts
+/// (the small buffer, then the device's default) and the rest.
+#[cfg(not(target_os = "android"))]
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
 /// Starts capturing what the computer plays. `on_audio` gets interleaved
 /// samples and the channel count, on the audio thread, so it mustn't block.
 #[cfg(not(target_os = "android"))]
@@ -62,9 +72,13 @@ pub fn start_capture(on_audio: impl FnMut(&[f32], usize) + Send + 'static) -> Re
             let build = |config: cpal::StreamConfig| {
                 let on_audio = on_audio.clone();
                 let failed = failed_flag.clone();
-                let err = move |e| {
+                let err = move |e: cpal::Error| {
                     tracing::warn!("capture: {e}");
-                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    // DeviceChanged: the stream has moved to the new default
+                    // device and still runs.
+                    if e.kind() != cpal::ErrorKind::DeviceChanged {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 };
                 match supported.sample_format() {
                     cpal::SampleFormat::I16 => {
@@ -77,7 +91,7 @@ pub fn start_capture(on_audio: impl FnMut(&[f32], usize) + Send + 'static) -> Re
                                 (on_audio.lock().unwrap())(&buf, ch);
                             },
                             err,
-                            None,
+                            Some(ACTIVATION_TIMEOUT),
                         )
                     }
                     cpal::SampleFormat::I32 => {
@@ -90,21 +104,26 @@ pub fn start_capture(on_audio: impl FnMut(&[f32], usize) + Send + 'static) -> Re
                                 (on_audio.lock().unwrap())(&buf, ch);
                             },
                             err,
-                            None,
+                            Some(ACTIVATION_TIMEOUT),
                         )
                     }
-                    _ => device.build_input_stream::<f32, _, _>(config, move |data, _| (on_audio.lock().unwrap())(data, ch), err, None),
+                    _ => device.build_input_stream::<f32, _, _>(
+                        config,
+                        move |data, _| (on_audio.lock().unwrap())(data, ch),
+                        err,
+                        Some(ACTIVATION_TIMEOUT),
+                    ),
                 }
             };
             // 5 ms device buffers, the packet size, where the device takes
             // them; its default otherwise.
             let small = match supported.buffer_size() {
                 cpal::SupportedBufferSize::Range { min, max } => {
-                    Some(cpal::StreamConfig { buffer_size: cpal::BufferSize::Fixed((rate / 200).clamp(*min, *max)), ..config.clone() })
+                    Some(cpal::StreamConfig { buffer_size: cpal::BufferSize::Fixed((rate / 200).clamp(*min, *max)), ..config })
                 }
                 _ => None,
             };
-            let stream = match small.map(&build) {
+            let stream = match small.map(build) {
                 Some(Ok(stream)) => stream,
                 _ => build(config).map_err(|e| e.to_string())?,
             };
@@ -122,7 +141,7 @@ pub fn start_capture(on_audio: impl FnMut(&[f32], usize) + Send + 'static) -> Re
             }
         }
     })?;
-    match ready_rx.recv() {
+    match ready_rx.recv_timeout(START_TIMEOUT) {
         Ok(Ok((rate, channels))) => Ok(Capture {
             rate,
             channels,
@@ -133,7 +152,10 @@ pub fn start_capture(on_audio: impl FnMut(&[f32], usize) + Send + 'static) -> Re
             let _ = thread.join();
             Err(Error::Audio(e))
         }
-        Err(_) => Err(Error::Audio("the capture thread ended".into())),
+        // The thread is left to finish on its own: with the stop channel
+        // closed, it drops the stream if it gets one.
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Error::Audio(format!("capture not started after {} s", START_TIMEOUT.as_secs()))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::Audio("the capture thread ended".into())),
     }
 }
 
