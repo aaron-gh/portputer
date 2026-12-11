@@ -127,7 +127,7 @@ final class ClientModel: ObservableObject {
         guard canSend, let target = info?.id, normalKeyboardAlert == nil else { return }
         guard secureComparison == nil else {
             message = "Finish or cancel secure-screen enrollment first."
-            AccessibilityNotification.Announcement(message).post()
+            announce(message)
             return
         }
         setCapturing(false)
@@ -147,7 +147,7 @@ final class ClientModel: ObservableObject {
             guard let parent = NSApp.windows.first(where: { $0.title == "Connect to Computer" }) ?? NSApp.keyWindow else {
                 self.normalKeyboardAlert = nil
                 self.message = "Open Connect to Computer and try Use Normal Keyboard Only again."
-                AccessibilityNotification.Announcement(self.message).post()
+                announce(self.message)
                 return
             }
             NSApp.activate(ignoringOtherApps: true)
@@ -493,7 +493,7 @@ final class ClientModel: ObservableObject {
             else {
                 if code.hasPrefix("secure_input_") {
                     if code != "secure_input_paused" { m.secureComparison = nil }
-                    if m.message != message { AccessibilityNotification.Announcement(message).post() }
+                    if m.message != message { announce(message) }
                 }
                 m.message = message
             }
