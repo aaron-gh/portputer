@@ -16,10 +16,15 @@ private let hotKeysExceptUniversalAccess: Int32 = 2
 /// combinations arrive through performKeyEquivalent and never get a key-up,
 /// so they're sent as taps; a key held while Command is down never gets its
 /// key-up either, so held keys are released when a modifier is; modifiers
-/// arrive as flagsChanged, read from their device-specific flags.
+/// arrive as flagsChanged, read from their device-specific flags. Only
+/// releases of keys whose presses were sent are sent, so the keys held for
+/// Control-Command-Escape when it starts capture aren't released on the
+/// computer.
 final class KeyCaptureView: NSView {
     var send: ((UInt16, Bool, Bool) -> Void)?
     var onEscape: (() -> Void)?
+    /// Control-Command-Escape while this view's window is key, capturing or not.
+    var onShortcut: (() -> Void)?
 
     var isCapturing = false {
         didSet {
@@ -33,6 +38,7 @@ final class KeyCaptureView: NSView {
 
     private var heldKeys = Set<UInt16>()
     private var heldModifiers = Set<UInt16>()
+    private var shortcutMonitor: Any?
 
     private static let modifierMasks: [UInt16: UInt] = [
         0x37: 0x0008, 0x36: 0x0010, // Command
@@ -43,7 +49,8 @@ final class KeyCaptureView: NSView {
     private static let capsLock: UInt16 = 0x39
     private static let function: UInt16 = 0x3F
 
-    /// Control-Command-Escape gives the keyboard back to the Mac.
+    /// Control-Command-Escape switches the keyboard between the Mac and the
+    /// computer. Its auto-repeats do nothing.
     static func isEscape(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         return event.keyCode == 0x35 && flags.contains([.control, .command])
@@ -56,18 +63,30 @@ final class KeyCaptureView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Keyboard to computer")
+        if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
+        shortcutMonitor = nil
+        guard window != nil else { return }
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, Self.isEscape(event), let window = self.window, event.window === window, window.isKeyWindow
+            else { return event }
+            if !event.isARepeat { self.onShortcut?() }
+            return nil
+        }
     }
 
     override func keyDown(with event: NSEvent) {
         guard isCapturing else { return super.keyDown(with: event) }
-        if Self.isEscape(event) { return onEscape?() ?? () }
+        if Self.isEscape(event) {
+            if !event.isARepeat { onEscape?() }
+            return
+        }
         heldKeys.insert(event.keyCode)
         send?(event.keyCode, true, event.isARepeat)
     }
 
     override func keyUp(with event: NSEvent) {
         guard isCapturing else { return super.keyUp(with: event) }
-        heldKeys.remove(event.keyCode)
+        guard heldKeys.remove(event.keyCode) != nil else { return }
         send?(event.keyCode, false, false)
     }
 
@@ -88,15 +107,15 @@ final class KeyCaptureView: NSView {
             heldModifiers.insert(code)
             send?(code, true, false)
         } else {
-            heldModifiers.remove(code)
+            let wasSent = heldModifiers.remove(code) != nil
             releaseHeldKeys()
-            send?(code, false, false)
+            if wasSent { send?(code, false, false) }
         }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if isCapturing, event.type == .keyDown, Self.isEscape(event) {
-            onEscape?()
+            if !event.isARepeat { onEscape?() }
             return true
         }
         guard isCapturing, event.type == .keyDown, event.modifierFlags.contains(.command) else { return false }
@@ -135,7 +154,7 @@ final class KeyboardLock {
         NSApp.presentationOptions = [.disableProcessSwitching, .disableForceQuit, .disableHideApplication]
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard KeyCaptureView.isEscape(event) else { return event }
-            onEscape()
+            if !event.isARepeat { onEscape() }
             return nil
         }
         setShortcuts(captured: NSApp.isActive)
@@ -170,17 +189,20 @@ struct KeyCapture: NSViewRepresentable {
     var capturing: Bool
     var send: (UInt16, Bool, Bool) -> Void
     var onEscape: () -> Void
+    var onShortcut: () -> Void
 
     func makeNSView(context: Context) -> KeyCaptureView {
         let view = KeyCaptureView()
         view.send = send
         view.onEscape = onEscape
+        view.onShortcut = onShortcut
         return view
     }
 
     func updateNSView(_ view: KeyCaptureView, context: Context) {
         view.send = send
         view.onEscape = onEscape
+        view.onShortcut = onShortcut
         if view.isCapturing != capturing {
             view.isCapturing = capturing
         }

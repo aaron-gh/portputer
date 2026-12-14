@@ -45,7 +45,8 @@ struct ClientView: View {
         .onChange(of: model.capturing) { _, on in
             if on {
                 KeyboardLock.shared.lock { model.setCapturing(false) }
-                announce("Keyboard to \(model.info?.name ?? "computer"). Control-Command-Escape returns it.")
+                let name = model.info?.name ?? "computer"
+                announce("Keyboard to \(name). Control-Command-Escape switches between \(name) and this Mac.")
             } else {
                 KeyboardLock.shared.unlock()
                 announce("Keyboard to Mac.")
@@ -126,15 +127,16 @@ struct ClientView: View {
             Text(info.sessionDescription)
             Toggle("Send Keyboard to Computer", isOn: Binding(get: { model.capturing }, set: { model.setCapturing($0) }))
             Text(model.capturing
-                 ? "Every key goes to \(info.name). Control-Command-Escape returns the keyboard to this Mac."
-                 : "Control-Command-Escape returns the keyboard to this Mac once it's sent.")
+                 ? "Every key goes to \(info.name). Control-Command-Escape switches the keyboard between this Mac and \(info.name)."
+                 : "Control-Command-Escape switches the keyboard between this Mac and \(info.name).")
                 .font(.caption)
             KeyCapture(
                 capturing: model.capturing,
                 send: { code, down, isRepeat in
                     if let name = codeForMacKey(keyCode: code) { model.key(name, down: down, repeat: isRepeat) }
                 },
-                onEscape: { model.setCapturing(false) }
+                onEscape: { model.setCapturing(false) },
+                onShortcut: { model.setCapturing(!model.capturing) }
             )
             .frame(height: 1)
             Toggle("Computer Audio", isOn: Binding(get: { model.audioWanted }, set: { model.setAudio($0) }))
