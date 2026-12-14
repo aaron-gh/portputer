@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::Error;
 use crate::transport::{Frame, MAX_DATA, Reader, Writer};
@@ -163,21 +163,34 @@ fn list(path: &str) -> Result<TransferReply, String> {
 }
 
 async fn send_file(writer: &Writer, path: &Path) -> Result<(), Error> {
-    let mut file = tokio::fs::File::open(path).await?;
+    let file = tokio::fs::File::open(path).await?;
     let size = file.metadata().await?.len();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     writer.send(&TransferReply::FileStart { name, size }).await?;
+    send_contents(writer, file, size, &|_, _| {}).await?;
+    writer.send(&TransferReply::FileEnd).await
+}
+
+/// Send only the announced bytes, even if the file changes during the transfer.
+async fn send_contents(
+    writer: &Writer,
+    file: impl AsyncRead + Unpin,
+    size: u64,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<(), Error> {
+    let mut file = file.take(size);
     let mut buf = vec![0u8; MAX_DATA];
     let mut sent = 0u64;
     while sent < size {
         let n = file.read(&mut buf).await?;
         if n == 0 {
-            break;
+            return Err(Error::Protocol("the file ended before the announced size".into()));
         }
         writer.send_data(&buf[..n]).await?;
         sent += n as u64;
+        progress(sent, size);
     }
-    writer.send(&TransferReply::FileEnd).await
+    Ok(())
 }
 
 /// Receives `size` bytes of data frames into a file.
@@ -194,24 +207,29 @@ async fn receive_into<T: serde::de::DeserializeOwned>(
     partial.push(".portputer-part");
     let partial = PathBuf::from(partial);
     let mut file = tokio::fs::File::create(&partial).await?;
-    let mut received = 0u64;
-    while received < size {
-        match reader.recv_frame::<T>().await? {
-            Frame::Data(data) => {
-                file.write_all(&data).await?;
-                received += data.len() as u64;
-                progress(received, size);
-            }
-            Frame::Message(_) => {
-                let _ = tokio::fs::remove_file(&partial).await;
+    let result = async {
+        let mut received = 0u64;
+        while received < size {
+            let Frame::Data(data) = reader.recv_frame::<T>().await? else {
                 return Err(Error::Protocol("the transfer stopped early".into()));
+            };
+            if data.is_empty() || data.len() as u64 > size - received {
+                return Err(Error::Protocol("file data does not match the announced size".into()));
             }
+            file.write_all(&data).await?;
+            received += data.len() as u64;
+            progress(received, size);
         }
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&partial, path).await?;
+        Ok(())
     }
-    file.flush().await?;
-    drop(file);
-    tokio::fs::rename(&partial, path).await?;
-    Ok(())
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&partial).await;
+    }
+    result
 }
 
 /// The clipboard copy that uploads are joining, and its files so far.
@@ -345,21 +363,11 @@ impl TransferClient {
     }
 
     pub async fn upload(&mut self, path: &Path, name: Option<&str>, clipboard: Option<u64>, progress: &(dyn Fn(u64, u64) + Send + Sync)) -> Result<String, Error> {
-        let mut file = tokio::fs::File::open(path).await?;
+        let file = tokio::fs::File::open(path).await?;
         let size = file.metadata().await?.len();
         let name = name.map(String::from).unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()));
         self.writer.send(&TransferRequest::Upload { name, size, clipboard }).await?;
-        let mut buf = vec![0u8; MAX_DATA];
-        let mut sent = 0u64;
-        while sent < size {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            self.writer.send_data(&buf[..n]).await?;
-            sent += n as u64;
-            progress(sent, size);
-        }
+        send_contents(&self.writer, file, size, progress).await?;
         match self.reply().await? {
             TransferReply::Done { path } => Ok(path),
             _ => Err(Error::Protocol("unexpected reply".into())),
@@ -370,6 +378,39 @@ impl TransferClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn transfer_pair() -> (Writer, Reader) {
+        let (a, b) = tokio::io::duplex(128 * 1024);
+        let (sender, receiver) = tokio::join!(
+            crate::transport::initiate(Box::new(a), &[1; 32], &[]),
+            crate::transport::respond(Box::new(b), &[2; 32])
+        );
+        (sender.unwrap().writer, receiver.unwrap().reader)
+    }
+
+    #[tokio::test]
+    async fn send_only_the_announced_file_size() {
+        let (writer, mut reader) = transfer_pair().await;
+        send_contents(&writer, &b"growing"[..], 4, &|sent, size| assert!(sent <= size)).await.unwrap();
+        let Frame::Data(data) = reader.recv_frame::<TransferReply>().await.unwrap() else {
+            panic!("expected file data");
+        };
+        assert_eq!(data, b"grow");
+        let result = send_contents(&writer, &b"short"[..], 6, &|_, _| {}).await;
+        assert!(matches!(result, Err(Error::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn oversized_data_is_not_saved() {
+        let (writer, mut reader) = transfer_pair().await;
+        let path = std::env::temp_dir().join(format!("portputer-size-{}", std::process::id()));
+        writer.send_data(b"abc").await.unwrap();
+        writer.send_data(b"de").await.unwrap();
+        let result = receive_into::<TransferReply>(&mut reader, &path, 4, &|_, _| {}).await;
+        assert!(matches!(result, Err(Error::Protocol(_))));
+        assert!(!path.exists());
+        assert!(!path.with_extension("portputer-part").exists());
+    }
 
     #[test]
     fn names() {
