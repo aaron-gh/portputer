@@ -27,6 +27,7 @@ final class KeyCaptureView: NSView {
                 window?.makeFirstResponder(self)
             } else {
                 releaseAll()
+                if window?.firstResponder === self { window?.makeFirstResponder(nil) }
             }
         }
     }
@@ -132,7 +133,9 @@ final class KeyboardLock {
     func lock(onEscape: @escaping () -> Void) {
         guard !isLocked else { return }
         isLocked = true
-        NSApp.presentationOptions = [.disableProcessSwitching, .disableForceQuit, .disableHideApplication]
+        // AppKit raises an exception if process switching or Force Quit is
+        // disabled without hiding the Dock.
+        NSApp.presentationOptions = [.autoHideDock, .disableProcessSwitching, .disableForceQuit, .disableHideApplication]
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard KeyCaptureView.isEscape(event) else { return event }
             onEscape()
